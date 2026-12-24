@@ -1,6 +1,6 @@
 {
   "name": "@expressjs-kusto/rate-limit",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Rate limiting extension for the Express.js-Kusto framework — per-route request limits with memory and Redis stores.",
   "keywords": [
     "express",
