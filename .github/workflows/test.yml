@@ -1,0 +1,43 @@
+name: tests
+on:
+    push:
+        branches: [main]
+    pull_request:
+
+permissions:
+    contents: read
+
+jobs:
+    test:
+        name: Node ${{ matrix.node }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        strategy:
+            fail-fast: false
+            matrix:
+                node: [20, 22, 24, 26]
+        services:
+            redis:
+                image: redis:7
+                ports:
+                    - 6379:6379
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+        env:
+            # Without it the tests that need a real Redis are skipped.
+            REDIS_URL: redis://127.0.0.1:6379
+        steps:
+            - uses: actions/checkout@v7
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: ${{ matrix.node }}
+                  cache: npm
+            - run: npm ci
+            - run: npm run typecheck
+            - run: npm test
+            - run: npm run build
+            # The tests run the TypeScript sources. This loads the built package.
+            - run: node -e "console.log(Object.keys(require('@expressjs-kusto/rate-limit')))"
