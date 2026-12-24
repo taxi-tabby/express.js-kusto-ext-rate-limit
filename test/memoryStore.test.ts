@@ -31,10 +31,8 @@ describe('memoryStore', () => {
         const counter = memoryStore().open({ windowMs: 10_000 });
         await counter.increment('a');
         clock += 4_000;
-        const { resetTime } = await counter.increment('a');
-        const left = resetTime!.getTime() - Date.now();
-        expect(left).toBeGreaterThan(5_900);
-        expect(left).toBeLessThanOrEqual(6_000);
+        jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+        expect((await counter.increment('a')).resetTime).toEqual(new Date(1_800_000_006_000));
     });
 
     it('keeps the counters of different limits apart', async () => {

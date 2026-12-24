@@ -3,6 +3,7 @@ import type { Store } from 'express-rate-limit';
 import { rateLimit, type RateLimitOptions } from '../src';
 import { Log } from '../src/log';
 import { StoreGuard, StoreUnavailable } from '../src/storeGuard';
+import { sleep, stopClock, until } from './support/clock';
 import { answerTrace, createApp, EXPRESS_MAJORS } from './support/express';
 
 const WINDOW = 60_000;
@@ -44,9 +45,9 @@ class FlakyStore {
     }
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 describe.each(EXPRESS_MAJORS)('a store that fails, on %s', (_name, express) => {
+    afterEach(() => jest.useRealTimers());
+
     /** An application with one limit, or with several that each request passes one after the other. */
     const setUp = (options: RateLimitOptions | RateLimitOptions[] = {}, storeTimeoutMs = 60) => {
         const store = new FlakyStore();
@@ -65,6 +66,18 @@ describe.each(EXPRESS_MAJORS)('a store that fails, on %s', (_name, express) => {
         const seen: number[] = [];
         for (let i = 0; i < times; i++) seen.push((await get(app)).status);
         return seen;
+    };
+    /** Lets so many clients ask at once, until each is waiting for the hanging store or has its answer. */
+    const crowd = async (server: any, store: FlakyStore, clients: number) => {
+        const before = store.asked;
+        const answers: number[] = [];
+        const all = Promise.all(
+            Array.from({ length: clients }, async (_, i) => {
+                answers.push((await get(server, `10.0.0.${i}`)).status);
+            }),
+        );
+        await until(() => store.asked - before + answers.length >= clients);
+        return { answers, all };
     };
 
     it("answers 503 with the framework's error document when limits refuse", async () => {
@@ -193,35 +206,21 @@ describe.each(EXPRESS_MAJORS)('a store that fails, on %s', (_name, express) => {
     });
 
     it('lets only a few requests at a time wait for a store that is down', async () => {
-        const { app, store } = setUp({ onStoreError: 'allow', max: 100 }, 5_000);
+        stopClock();
+        const { app, store } = setUp({ onStoreError: 'allow', max: 100 });
         const server = app.listen(0);
-        const ask = (clients: number) => {
-            const answers: number[] = [];
-            const all = Array.from({ length: clients }, async (_, i) => {
-                answers.push((await get(server, `10.0.0.${i}`)).status);
-            });
-            return { answers, all: Promise.all(all) };
-        };
-        /** Less than the 5 seconds that the store is given to answer. */
-        const soon = async (condition: () => boolean) => {
-            for (const end = performance.now() + 3_000; !condition() && performance.now() < end; ) await sleep(5);
-        };
         try {
             store.mode = 'down';
             await get(server); // finds out
             store.mode = 'hanging';
-            const first = ask(20);
-            await soon(() => first.answers.length >= 15);
-            await sleep(50);
-            expect(first.answers).toHaveLength(15);
-            expect(store.asked).toBe(1 + 5);
+            const first = await crowd(server, store, 20);
+            expect(first.answers).toEqual(Array(15).fill(200)); // Five are waiting.
             store.release();
             await first.all;
 
             // It has answered, so all requests ask it again.
-            const second = ask(20);
-            await soon(() => store.asked >= 6 + 20);
-            expect(store.asked).toBe(6 + 20);
+            const second = await crowd(server, store, 20);
+            expect(second.answers).toEqual([]);
             store.release();
             await second.all;
             expect(second.answers).toEqual(Array(20).fill(200));
@@ -232,48 +231,51 @@ describe.each(EXPRESS_MAJORS)('a store that fails, on %s', (_name, express) => {
     });
 
     it('goes on limiting the clients that a partly failing store can count', async () => {
+        stopClock();
         const { app, store, log } = setUp({ onStoreError: 'allow', max: 3 }, 300);
         const server = app.listen(0);
-        let over = false;
         try {
-            // Like one node of a cluster. Ten clients on it send one request after the other.
-            store.partly.set('ip:10.', 'hanging');
-            const unlucky = Array.from({ length: 10 }, async (_, i) => {
-                while (!over) expect((await get(server, `10.0.0.${i}`)).status).toBe(200);
-            });
+            store.partly.set('ip:10.', 'hanging'); // like one node of a cluster
             const seen: number[] = [];
-            for (const end = performance.now() + 1_000; performance.now() < end; await sleep(10)) {
-                seen.push((await get(server)).status);
+            for (let round = 1; round <= 3; round++) {
+                const unlucky = await crowd(server, store, 10);
+                expect(unlucky.answers).toEqual([]);
+                for (let i = 0; i < 3; i++) {
+                    seen.push((await get(server)).status);
+                    await jest.advanceTimersByTimeAsync(100);
+                }
+                await unlucky.all;
+                expect(unlucky.answers).toEqual(Array(10).fill(200));
             }
-            over = true;
-            await Promise.all(unlucky);
-            expect(seen.filter((status) => status === 200)).toHaveLength(3);
+            expect(seen).toEqual([200, 200, 200, 429, 429, 429, 429, 429, 429]);
             // It has answered all the time, so it cannot be "back".
             expect(log.Error).toHaveBeenCalledTimes(1);
             expect(log.Info).not.toHaveBeenCalled();
         } finally {
-            over = true;
+            store.release();
             server.close();
         }
     });
 
     it('goes on limiting them also after a while in which only the others have asked', async () => {
+        stopClock();
         const { app, store } = setUp({ max: 3 }, 300);
         const server = app.listen(0);
-        let over = false;
         try {
             store.partly.set('ip:10.', 'hanging');
-            const unlucky = Array.from({ length: 10 }, async (_, i) => {
-                while (!over) expect((await get(server, `10.0.0.${i}`)).status).toBe(503);
-            });
-            await sleep(700);
-            const seen: number[] = [];
-            for (let i = 0; i < 5; i++) seen.push((await get(server)).status);
-            over = true;
-            await Promise.all(unlucky);
-            expect(seen).toEqual([200, 200, 200, 429, 429]);
+            const first = await crowd(server, store, 10);
+            await jest.advanceTimersByTimeAsync(300);
+            await first.all;
+
+            // They come back at once, and as many of them wait as may.
+            const second = await crowd(server, store, 10);
+            expect(second.answers).toEqual(Array(5).fill(503));
+            expect(await statuses(server, 5)).toEqual([200, 200, 200, 429, 429]);
+            await jest.advanceTimersByTimeAsync(300);
+            await second.all;
+            expect(second.answers).toEqual(Array(10).fill(503));
         } finally {
-            over = true;
+            store.release();
             server.close();
         }
     });

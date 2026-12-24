@@ -32,6 +32,9 @@ function problemsIn(file: string): string[] {
     });
 }
 
+// The compiler has a lot to read, and other programs may need the computer as well.
+jest.setTimeout(120_000);
+
 describe('types', () => {
     it("augment.d.ts adds RATE_LIMIT to the framework's router and keeps everything else", () => {
         expect(problemsIn('route.ts')).toEqual([]);

@@ -1,9 +1,13 @@
 import request from 'supertest';
 import type { Request } from 'express';
 import { rateLimit, type RateLimitMiddlewareOptions } from '../src';
+import { stopClock } from './support/clock';
 import { answerTrace, createApp, EXPRESS_MAJORS } from './support/express';
 
 describe.each(EXPRESS_MAJORS)('a limit on %s', (_name, express) => {
+    beforeEach(stopClock);
+    afterEach(() => jest.useRealTimers());
+
     /** An app with one limited route, plus the limit's options. */
     const appWith = (options: Partial<RateLimitMiddlewareOptions> = {}, log = quietLog()) => {
         const limits = rateLimit();
@@ -60,9 +64,17 @@ describe.each(EXPRESS_MAJORS)('a limit on %s', (_name, express) => {
             for (const headers of ['draft-8', 'draft-7', 'draft-6', false] as const) {
                 const app = appWith({ max: 1, windowMs: 5_000, headers });
                 expect((await request(app).get('/')).headers['retry-after']).toBeUndefined();
-                const refused = await request(app).get('/');
-                expect(refused.status).toBe(429);
-                expect(refused.headers['retry-after']).toBe('5');
+                for (const [passed, left] of [
+                    [0, '5'],
+                    [999, '5'],
+                    [1, '4'],
+                    [3_999, '1'],
+                ] as const) {
+                    jest.advanceTimersByTime(passed);
+                    const refused = await request(app).get('/');
+                    expect(refused.status).toBe(429);
+                    expect(refused.headers['retry-after']).toBe(left);
+                }
             }
         });
 
@@ -79,16 +91,12 @@ describe.each(EXPRESS_MAJORS)('a limit on %s', (_name, express) => {
         });
 
         it('allows requests again in the next window', async () => {
-            let clock = 5_000;
-            const now = jest.spyOn(performance, 'now').mockImplementation(() => clock);
-            try {
-                const app = appWith({ max: 1, windowMs: 1_000 });
-                expect(await statuses(app, 2)).toEqual([200, 429]);
-                clock += 1_000;
-                expect(await statuses(app, 2)).toEqual([200, 429]);
-            } finally {
-                now.mockRestore();
-            }
+            const app = appWith({ max: 1, windowMs: 1_000 });
+            expect(await statuses(app, 2)).toEqual([200, 429]);
+            jest.advanceTimersByTime(999);
+            expect(await statuses(app, 1)).toEqual([429]);
+            jest.advanceTimersByTime(1);
+            expect(await statuses(app, 2)).toEqual([200, 429]);
         });
     });
 
@@ -96,13 +104,13 @@ describe.each(EXPRESS_MAJORS)('a limit on %s', (_name, express) => {
         it('sends the draft-8 headers by default', async () => {
             const { headers } = await request(appWith()).get('/');
             expect(headers['ratelimit-policy']).toMatch(/^"2-in-1min"; q=2; w=60; pk=:.+:$/);
-            expect(headers['ratelimit']).toMatch(/^"2-in-1min"; r=1; t=(60|59)$/);
+            expect(headers['ratelimit']).toBe('"2-in-1min"; r=1; t=60');
             expect(headers['x-ratelimit-limit']).toBeUndefined();
         });
 
         it('can send draft-7 or draft-6 instead, or none', async () => {
             const draft7 = await request(appWith({ headers: 'draft-7' })).get('/');
-            expect(draft7.headers['ratelimit']).toMatch(/^limit=2, remaining=1, reset=(60|59)$/);
+            expect(draft7.headers['ratelimit']).toBe('limit=2, remaining=1, reset=60');
             const draft6 = await request(appWith({ headers: 'draft-6' })).get('/');
             expect(draft6.headers['ratelimit-limit']).toBe('2');
             expect(draft6.headers['ratelimit-remaining']).toBe('1');

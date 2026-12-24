@@ -1,10 +1,15 @@
 import { rateLimit, redisStore } from '../src';
+import { stopClock } from './support/clock';
 import { FakeIoRedis, FakeNodeRedis, FakeRedisServer } from './support/fakeRedis';
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+/** More than the fake client needs to connect. */
+const settle = () => jest.advanceTimersByTimeAsync(20);
 const newLog = () => ({ Info: jest.fn(), Warn: jest.fn(), Error: jest.fn() });
 
 describe('the extension object', () => {
+    beforeEach(stopClock);
+    afterEach(() => jest.useRealTimers());
+
     it('has the shape the framework accepts', () => {
         const extension = rateLimit();
         expect(extension.name).toBe('@expressjs-kusto/rate-limit');
@@ -44,7 +49,6 @@ describe('the extension object', () => {
         });
 
         it('warns after 10 seconds without an answer, but does not keep the process alive to do so', async () => {
-            jest.useFakeTimers({ doNotFake: ['performance'] });
             const timers = jest.spyOn(globalThis, 'setTimeout');
             try {
                 for (const answers of [true, false]) {
@@ -69,7 +73,6 @@ describe('the extension object', () => {
                 }
             } finally {
                 timers.mockRestore();
-                jest.useRealTimers();
             }
         });
 
@@ -93,7 +96,8 @@ describe('the extension object', () => {
             expect(build(rateLimit({ store: redisStore({ prefix: 'a:', client: ioredis }) }))[0]).toContain('lazyConnect');
 
             const nodeRedis = new FakeNodeRedis(new FakeRedisServer());
-            await nodeRedis.connect();
+            void nodeRedis.connect();
+            await settle();
             expect(build(rateLimit({ store: redisStore({ prefix: 'a:', client: nodeRedis }) }))).toHaveLength(1);
         });
 

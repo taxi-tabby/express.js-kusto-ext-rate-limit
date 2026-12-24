@@ -1,12 +1,16 @@
 import request from 'supertest';
 import type { Request, RequestHandler } from 'express';
 import { rateLimit } from '../src';
+import { stopClock } from './support/clock';
 import { answerTrace, createApp, EXPRESS_MAJORS, trace } from './support/express';
 import { kustoRouterClass } from './support/kustoRouter';
 
 const LIMIT = { max: 1, windowMs: 60_000 };
 
 describe.each(EXPRESS_MAJORS)('RATE_LIMIT on %s', (_name, express) => {
+    beforeEach(stopClock);
+    afterEach(() => jest.useRealTimers());
+
     /** A router class with RATE_LIMIT registered, the way the framework loads an extension. */
     const setUp = (extension = rateLimit()) => {
         const KustoRouter = kustoRouterClass(express, extension);

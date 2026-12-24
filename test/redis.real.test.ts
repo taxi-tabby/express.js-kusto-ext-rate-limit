@@ -4,6 +4,7 @@ import { Redis } from 'ioredis';
 import { createClient } from 'redis';
 import request from 'supertest';
 import { rateLimit, redisStore, type RateLimitOptions } from '../src';
+import { until } from './support/clock';
 import { answerTrace, createApp } from './support/express';
 import { TcpProxy } from './support/tcpProxy';
 
@@ -53,7 +54,8 @@ withRedis.each(Object.entries(LIBRARIES))('a real Redis through %s', (_name, con
         const limits = rateLimit({
             store,
             defaults: { max: 2, windowMs: 60_000, onStoreError: 'refuse', ...options },
-            storeTimeoutMs: 500,
+            // Short where Redis goes away, or else long enough for a busy computer.
+            storeTimeoutMs: address === url ? 10_000 : 2_000,
         });
         limits.onInit!({ log } as any);
         const app = createApp(express);
@@ -65,35 +67,37 @@ withRedis.each(Object.entries(LIBRARIES))('a real Redis through %s', (_name, con
         for (let i = 0; i < times; i++) seen.push((await request(app).get('/').set('x-test-ip', ip)).status);
         return seen;
     };
-    const until = async (condition: () => Promise<boolean>) => {
-        for (const start = Date.now(); Date.now() - start < 15_000; ) {
-            if (await condition()) return;
-            await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-        throw new Error('gave up waiting');
-    };
+    /** Waits until Redis counts, which shows when a client that no test looks at is refused. */
+    const untilLimited = (app: Express) => until(async () => (await statuses(app, 1, '203.0.113.2'))[0] === 429);
+
+    /** Where the count of the client is kept that `statuses` asks as. */
+    const keyOfClient = () => `${prefix}60000:name:"test":ip:203.0.113.1`;
 
     it('limits, and leaves nothing behind that does not expire', async () => {
         const { app, command } = startProcess();
         expect(await statuses(app, 4)).toEqual([200, 200, 429, 429]);
-        const key = `${prefix}60000:name:"test":ip:203.0.113.1`;
-        expect(await command('KEYS', `${prefix}*`)).toEqual([key]);
-        const left = Number(await command('PTTL', key));
+        expect(await command('KEYS', `${prefix}*`)).toEqual([keyOfClient()]);
+        const left = Number(await command('PTTL', keyOfClient()));
         expect(left).toBeGreaterThan(30_000);
         expect(left).toBeLessThanOrEqual(60_000);
         expect(log.Error).not.toHaveBeenCalled();
     });
 
     it('starts a new window when the old one is over, no matter how many requests came', async () => {
-        const { app } = startProcess({ max: 1, windowMs: 1_500 });
-        const start = Date.now();
+        const { app, command } = startProcess({ max: 1 });
         expect(await statuses(app, 2)).toEqual([200, 429]);
+
+        // As if half of the window were over. Refused requests do not extend it.
+        await command('PEXPIRE', keyOfClient(), '30000');
         const { headers } = await request(app).get('/').set('x-test-ip', '203.0.113.1');
-        expect(['1', '2']).toContain(headers['retry-after']);
-        await until(async () => (await statuses(app, 1))[0] === 200);
-        // Refused requests did not extend the window.
-        expect(Date.now() - start).toBeGreaterThanOrEqual(1_400);
-        expect(Date.now() - start).toBeLessThan(6_000);
+        expect(Number(headers['retry-after'])).toBeLessThanOrEqual(30);
+        expect(await statuses(app, 2)).toEqual([429, 429]);
+        expect(Number(await command('PTTL', keyOfClient()))).toBeLessThanOrEqual(30_000);
+
+        await command('PEXPIRE', keyOfClient(), '1');
+        await until(async () => (await command('EXISTS', keyOfClient())) === 0);
+        expect(await statuses(app, 2)).toEqual([200, 429]);
+        expect(Number(await command('PTTL', keyOfClient()))).toBeGreaterThan(30_000);
     });
 
     it('lets exactly max requests through across processes, however they race', async () => {
@@ -152,24 +156,26 @@ withRedis.each(Object.entries(LIBRARIES))('a real Redis through %s', (_name, con
 
         it('refuses quickly, keeps running, and limits again once it is back', async () => {
             const { app } = startProcess({ max: 3 }, viaProxy);
+            await untilLimited(app);
             expect(await statuses(app, 1)).toEqual([200]);
 
             await proxy.down();
             expect(await statuses(app, 1)).toEqual([503]);
             const start = performance.now();
             expect(await statuses(app, 20)).toEqual(Array(20).fill(503));
-            // Waiting for the timeout each time would take 10 seconds.
-            expect(performance.now() - start).toBeLessThan(5_000);
+            // Waiting for the timeout each time would take 40 seconds.
+            expect(performance.now() - start).toBeLessThan(20_000);
 
             await proxy.up();
-            await until(async () => (await statuses(app, 1))[0] !== 503);
+            await untilLimited(app);
             // Redis kept the count, so the limit is where it was.
-            expect(await statuses(app, 2)).toEqual([200, 429]);
+            expect(await statuses(app, 3)).toEqual([200, 200, 429]);
             expect(log.Error.mock.calls.length).toBeLessThanOrEqual(2);
         });
 
         it('lets requests through when told to, and limits again once it is back', async () => {
             const { app } = startProcess({ max: 1, onStoreError: 'allow' }, viaProxy);
+            await untilLimited(app);
             expect(await statuses(app, 2)).toEqual([200, 429]);
             await proxy.down();
             expect(await statuses(app, 5)).toEqual([200, 200, 200, 200, 200]);
@@ -178,27 +184,31 @@ withRedis.each(Object.entries(LIBRARIES))('a real Redis through %s', (_name, con
         });
 
         it('does not wait for a Redis that stopped answering', async () => {
-            const { app } = startProcess({ max: 100 }, viaProxy);
-            expect(await statuses(app, 1)).toEqual([200]);
+            const { app } = startProcess({}, viaProxy);
+            await untilLimited(app);
             proxy.hold(true);
             expect(await statuses(app, 1)).toEqual([503]);
-            expect(log.Error.mock.calls[0]![0]).toContain('no answer within 500 ms');
+            expect(log.Error.mock.calls[0]![0]).toContain('no answer within 2000 ms');
             proxy.hold(false);
-            await until(async () => (await statuses(app, 1))[0] === 200);
+            await untilLimited(app);
         });
 
         it.each(['lasts', 'breaks'])('charges nobody it refused before Redis saw the request, if the connection %s', async (end) => {
             const { app, command } = startProcess({ max: 2 }, viaProxy);
+            await untilLimited(app);
             expect(await statuses(app, 1)).toEqual([200]);
             proxy.hold(true);
-            expect(await statuses(app, 3)).toEqual([503, 503, 503]);
+            const others = ['203.0.113.3', '203.0.113.4'];
+            const refused = ['203.0.113.1', ...others].map((ip) => statuses(app, 1, ip));
+            expect(await Promise.all(refused)).toEqual([[503], [503], [503]]);
             if (end === 'breaks') await proxy.down();
             proxy.hold(false);
             if (end === 'breaks') await proxy.up();
 
             // Redis now gets to see what the client library has kept. That comes before this request.
-            await until(async () => (await statuses(app, 1, '203.0.113.2'))[0] === 200);
+            await untilLimited(app);
             expect(await statuses(app, 2)).toEqual([200, 429]);
+            for (const ip of others) expect(await statuses(app, 3, ip)).toEqual([200, 200, 429]);
             for (const key of await command('KEYS', `${prefix}*`)) {
                 expect(Number(await command('PTTL', key))).toBeGreaterThan(0);
             }
@@ -209,8 +219,8 @@ withRedis.each(Object.entries(LIBRARIES))('a real Redis through %s', (_name, con
             const { app } = startProcess({ max: 2 }, viaProxy);
             expect(await statuses(app, 2)).toEqual([503, 503]);
             await proxy.up();
-            await until(async () => (await statuses(app, 1))[0] === 200);
-            expect(await statuses(app, 2)).toEqual([200, 429]);
+            await untilLimited(app);
+            expect(await statuses(app, 3)).toEqual([200, 200, 429]);
         });
     });
 });
