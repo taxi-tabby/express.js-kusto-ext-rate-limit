@@ -4,8 +4,6 @@ Request limits for the [Express.js-Kusto](https://github.com/taxi-tabby/express.
 Say per route how often a client may call it, and count in memory or in Redis. Works together with `WITH()`
 guards. No changes to framework core.
 
-> **Status:** complete, but not published to npm yet.
-
 ```typescript
 router.WITH('authJwt').RATE_LIMIT({ max: 5, windowMs: 60_000 }, (r) => r.POST(handler));
 ```
@@ -21,9 +19,6 @@ Node.js 20 or later.
 ```bash
 npm install @expressjs-kusto/rate-limit
 ```
-
-Until it is on npm, build the package yourself: in a clone of this repository run `npm install`,
-`npm run build` and `npm pack`, then `npm install <path to the .tgz>` in your project.
 
 ### 1. Activate the extension
 
